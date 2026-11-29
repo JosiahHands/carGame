@@ -7,6 +7,7 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity, clippy::needless_range_loop)]
 use std::collections::HashMap;
 
+use bevy::anti_alias::smaa::Smaa;
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::camera::visibility::VisibilityRange;
 use bevy::camera::{Exposure, Hdr};
@@ -19,6 +20,7 @@ use bevy::post_process::dof::DepthOfField;
 use bevy::post_process::effect_stack::{ChromaticAberration, Vignette};
 use bevy::post_process::motion_blur::MotionBlur;
 use bevy::prelude::*;
+use bevy::render::renderer::RenderAdapterInfo;
 use bevy::render::view::{ColorGrading, ColorGradingGlobal};
 use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
 use game::carmodel::{CarLook, Ghost};
@@ -66,7 +68,12 @@ impl Plugin for PhotoRealPack {
                 PackOption::Choice("headlightShadows", "Headlight shadows", on_off(), "on".into()),
             ],
         );
+        let blur_everywhere = fix_motion_blur_shader(app);
+        let o = options(app.world().resource::<Packs>());
         app.init_resource::<State>()
+            .insert_resource(o)
+            .insert_resource(BlurEverywhere(blur_everywhere))
+            .add_systems(PreUpdate, refresh_options)
             .add_systems(Startup, setup)
             .add_systems(Update, (load_models, dress_cars, night_lights, beams).after(game::GameSet::Frame))
             .add_systems(
@@ -79,7 +86,45 @@ impl Plugin for PhotoRealPack {
     }
 }
 
-#[derive(Clone, Debug)]
+/// The pack's settings, read once each time they change (not by every system, every frame).
+/// Bevy's motion blur shader, changed so that DirectX 12's built-in shader
+/// compiler (FXC) can build it.
+///
+/// FXC can't build a loop whose length isn't fixed when it samples a texture
+/// with `textureSample` inside ("X3511: unable to unroll loop"), so the blur
+/// failed to build and Bevy closed the game. The loop's samples now name
+/// their detail level (`textureSampleLevel`, level 0, the only one these
+/// screen textures have), which draws exactly the same. Bevy only reads the
+/// shader when the first frame starts, after every plugin is built, so the
+/// changed copy is the one it finds. Returns whether the change was made
+/// (a newer Bevy may have written the shader differently).
+fn fix_motion_blur_shader(app: &mut App) -> bool {
+    const SHADER: &str = include_str!("../../../libs/bevy_post_process-0.20.1/src/motion_blur/motion_blur.wesl");
+    let mut fixed = SHADER.to_string();
+    for texture in ["screen_texture", "motion_vectors"] {
+        let sample = format!("textureSample({texture}, texture_sampler, sample_uv)");
+        if fixed.matches(&sample).count() != 1 {
+            warn!("Photo Real: Bevy's motion blur shader has changed; speed blur stays off on DirectX 12");
+            return false;
+        }
+        fixed = fixed.replace(&sample, &format!("textureSampleLevel({texture}, texture_sampler, sample_uv, 0.0)"));
+    }
+    let Some(embedded) = app.world().get_resource::<bevy::asset::io::embedded::EmbeddedAssetRegistry>() else {
+        return false;
+    };
+    embedded.insert_asset(
+        std::path::PathBuf::new(),
+        std::path::Path::new("bevy_post_process/motion_blur/motion_blur.wesl"),
+        fixed.into_bytes(),
+    );
+    true
+}
+
+/// Whether speed blur works on every graphics system (see `fix_motion_blur_shader`).
+#[derive(Resource)]
+struct BlurEverywhere(bool);
+
+#[derive(Resource, Clone, Debug)]
 struct Options {
     on: bool,
     quality: String,
@@ -115,6 +160,12 @@ fn options(packs: &Packs) -> Options {
         lens_rain: s("lensRain", "on") == "on",
         beams: n("beams", 0.5),
         headlight_shadows: s("headlightShadows", "on") == "on",
+    }
+}
+
+fn refresh_options(packs: Res<Packs>, mut o: ResMut<Options>) {
+    if packs.is_changed() {
+        *o = options(&packs);
     }
 }
 
@@ -161,6 +212,8 @@ struct State {
     beam_car: Option<Entity>,
     lens_rain: f32,
     drops: Vec<(f32, f32, f32, f32)>,
+    /// The film grain tile, and the grain amount it was made for.
+    grain: Option<(f32, egui::TextureHandle)>,
 }
 
 fn setup(mut commands: Commands, mut state: ResMut<State>, mut media: ResMut<Assets<ScatteringMedium>>) {
@@ -185,7 +238,7 @@ fn setup(mut commands: Commands, mut state: ResMut<State>, mut media: ResMut<Ass
 
 /// Starts loading the car models the first time the pack is on.
 fn load_models(
-    packs: Res<Packs>,
+    o: Res<Options>,
     mut state: ResMut<State>,
     assets: Res<AssetServer>,
     gltfs: Res<Assets<Gltf>>,
@@ -194,7 +247,6 @@ fn load_models(
     gltf_materials: Res<Assets<GltfMaterial>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let o = options(&packs);
     if !o.on || !o.real_models || state.failed || !state.models.is_empty() {
         return;
     }
@@ -336,14 +388,13 @@ fn material_names(assets: &AssetServer, handle: &Handle<Gltf>) -> Vec<String> {
 
 /// Puts real bodies on cars (and takes them off when switched off).
 fn dress_cars(
-    packs: Res<Packs>,
+    o: Res<Options>,
     mut state: ResMut<State>,
     cars: Query<(Entity, &CarLook), Without<Ghost>>,
     mut commands: Commands,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut shift: ResMut<game::carmodel::ExhaustShift>,
 ) {
-    let o = options(&packs);
     let want = o.on && o.real_models && !state.models.is_empty();
     // Undress cars that are gone or shouldn't be dressed.
     let dressed: Vec<(Entity, Entity)> = state.dressed.iter().map(|(a, b)| (*a, *b)).collect();
@@ -406,7 +457,19 @@ fn dress_cars(
             _ => rig.mats.body_paint.clone(),
         };
         let body = commands.spawn((place, Visibility::default(), ChildOf(rig.body))).id();
-        for (parts, range) in [(&model.near, 0.0..45.0), (&model.far, 45.0..100_000.0)] {
+        // The detailed model up close and the simple one far away, cross-faded
+        // between 40 and 50 m so the swap doesn't pop.
+        let near = VisibilityRange {
+            start_margin: 0.0..0.0,
+            end_margin: 40.0..50.0,
+            use_aabb: false,
+        };
+        let far = VisibilityRange {
+            start_margin: 40.0..50.0,
+            end_margin: 100_000.0..100_000.0,
+            use_aabb: false,
+        };
+        for (parts, range) in [(&model.near, near), (&model.far, far)] {
             for p in parts.iter() {
                 let material = match p.kind {
                     "paint" => paint.clone(),
@@ -419,11 +482,7 @@ fn dress_cars(
                     Mesh3d(p.mesh.clone()),
                     MeshMaterial3d(material),
                     p.transform,
-                    VisibilityRange {
-                        start_margin: range.start..range.start,
-                        end_margin: range.end..range.end,
-                        use_aabb: false,
-                    },
+                    range.clone(),
                     ChildOf(body),
                 ));
                 if p.kind == "glass" {
@@ -452,17 +511,53 @@ fn dress_cars(
 }
 
 /// The camera: HDR, the sky's light, bloom, filmic color, lens effects and ambient occlusion.
+///
+/// The effects are set up once whenever the options change; each frame only
+/// the speed-driven values are updated, in place.
 #[allow(clippy::type_complexity)]
 fn camera(
-    packs: Res<Packs>,
+    o: Res<Options>,
     game: Res<Game>,
+    adapter: Option<Res<RenderAdapterInfo>>,
+    blur_everywhere: Res<BlurEverywhere>,
     mut commands: Commands,
-    mut cam: Query<(Entity, &mut Transform, Option<&mut Tonemapping>, Option<&Hdr>), With<MainCamera>>,
-    mut was_on: Local<Option<String>>,
+    mut cam: Query<
+        (
+            Entity,
+            &Transform,
+            Option<&mut MotionBlur>,
+            Option<&mut ChromaticAberration>,
+            Option<&mut TemporalAntiAliasing>,
+            Has<DepthOfField>,
+        ),
+        With<MainCamera>,
+    >,
+    mut was_on: Local<Option<u64>>,
+    mut last_place: Local<Option<(Vec3, Mode)>>,
 ) {
-    let o = options(&packs);
-    let Ok((entity, transform, _, _)) = cam.single_mut() else { return };
-    let key = format!("{:?}", (o.on, &o.quality, &o.tone, &o.look, game.settings.antialias));
+    let Ok((entity, transform, blur, aberration, taa, has_dof)) = cam.single_mut() else {
+        return;
+    };
+    // Unless its shader could be fixed, Bevy's motion blur fails to build on
+    // DirectX 12 and takes the game down with it.
+    let dx12 = adapter.is_some_and(|a| a.backend.to_str() == "dx12");
+    // Medium multisamples, which runs the blur for every sample: too costly for the cheap preset.
+    let blurs = o.speed_blur > 0.0 && o.quality != "medium" && (blur_everywhere.0 || !dx12);
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        (
+            o.on,
+            &o.quality,
+            &o.tone,
+            &o.look,
+            o.vignette.to_bits(),
+            blurs,
+            game.settings.antialias,
+        )
+            .hash(&mut h);
+        h.finish()
+    };
     let mut e = commands.entity(entity);
     if !o.on {
         if was_on.take().is_some() {
@@ -476,6 +571,7 @@ fn camera(
                 MotionBlur,
                 ScreenSpaceAmbientOcclusion,
                 TemporalAntiAliasing,
+                Smaa,
                 DepthOfField,
                 ColorGrading,
                 Exposure,
@@ -487,7 +583,12 @@ fn camera(
         }
         return;
     }
-    if was_on.as_deref() != Some(key.as_str()) {
+    let speed = if game.mode == Mode::Drive {
+        (game.physics.speed() / 55.0).min(1.0) as f32
+    } else {
+        0.0
+    };
+    if *was_on != Some(key) {
         *was_on = Some(key);
         let tone = match o.tone.as_str() {
             "aces" => Tonemapping::AcesFitted,
@@ -526,42 +627,69 @@ fn camera(
             AtmosphereEnvironmentMapLight::default(),
             Bloom::NATURAL,
             grading,
+            Vignette {
+                intensity: o.vignette * 0.8,
+                ..default()
+            },
+            ChromaticAberration {
+                intensity: o.aberration * 0.012 * (1.0 + speed),
+                ..default()
+            },
         ));
         if o.quality == "medium" {
-            e.remove::<(ScreenSpaceAmbientOcclusion, TemporalAntiAliasing)>();
+            e.remove::<(ScreenSpaceAmbientOcclusion, TemporalAntiAliasing, Smaa)>();
             e.insert(if game.settings.antialias { Msaa::Sample4 } else { Msaa::Off });
         } else {
-            // Ambient occlusion needs the scene without multisampling.
+            // Ambient occlusion needs the scene without multisampling, so
+            // High smooths edges with SMAA and Ultra with TAA instead.
             e.insert((Msaa::Off, ScreenSpaceAmbientOcclusion::default()));
             if o.quality == "ultra" {
+                e.remove::<Smaa>();
                 e.insert(TemporalAntiAliasing::default());
             } else {
                 e.remove::<TemporalAntiAliasing>();
+                if game.settings.antialias {
+                    e.insert(Smaa::default());
+                } else {
+                    e.remove::<Smaa>();
+                }
             }
         }
+        // Motion blur makes every frame draw motion vectors, so it's only on
+        // when it can show.
+        if blurs {
+            e.insert(MotionBlur {
+                shutter_angle: o.speed_blur * speed * 0.9,
+                samples: 4,
+            });
+        } else {
+            e.remove::<MotionBlur>();
+        }
+        // Everything below changes each frame; next frame it finds the new components.
+        return;
     }
-    // Things that change every frame.
-    let night = game.mode == Mode::Drive && false;
-    let _ = night;
-    let speed = if game.mode == Mode::Drive {
-        (game.physics.speed() / 55.0).min(1.0) as f32
-    } else {
-        0.0
-    };
-    e.insert((
-        Vignette {
-            intensity: o.vignette * 0.8,
-            ..default()
-        },
-        ChromaticAberration {
-            intensity: o.aberration * 0.012 * (1.0 + speed),
-            ..default()
-        },
-        MotionBlur {
-            shutter_angle: o.speed_blur * speed * 0.9,
-            samples: 4,
-        },
-    ));
+    // Things that change every frame, changed in place.
+    if let Some(mut blur) = blur {
+        let shutter = o.speed_blur * speed * 0.9;
+        if blur.shutter_angle != shutter {
+            blur.shutter_angle = shutter;
+        }
+    }
+    if let Some(mut a) = aberration {
+        let intensity = o.aberration * 0.012 * (1.0 + speed);
+        if a.intensity != intensity {
+            a.intensity = intensity;
+        }
+    }
+    // A camera cut (a reset, a new place, another camera) starts TAA's
+    // history again, so the old view doesn't ghost into the new one.
+    let place = (transform.translation, game.mode);
+    if let Some(mut taa) = taa
+        && last_place.is_some_and(|(at, mode)| mode != place.1 || at.distance(place.0) > 20.0)
+    {
+        taa.reset = true;
+    }
+    *last_place = Some(place);
     if game.mode == Mode::Photo {
         let focus = transform.translation.distance(game.car_position() + Vec3::Y * 0.8);
         e.insert(DepthOfField {
@@ -569,7 +697,7 @@ fn camera(
             aperture_f_stops: 1.4,
             ..default()
         });
-    } else {
+    } else if has_dof {
         e.remove::<DepthOfField>();
     }
 }
@@ -586,15 +714,14 @@ fn sun_height(time: &str) -> f32 {
 /// The real sky, and the sun where it shows it, as bright as real sunlight.
 #[allow(clippy::type_complexity)]
 fn sky_and_sun(
-    packs: Res<Packs>,
+    o: Res<Options>,
     world: Res<World>,
     mut state: ResMut<State>,
     mut commands: Commands,
     mut sky: Query<&mut Visibility, With<SkyDome>>,
     mut sun: Query<(&mut DirectionalLight, &mut Transform), With<Sun>>,
-    mut camera: Query<(Entity, Option<&mut AmbientLight>), With<MainCamera>>,
+    mut camera: Query<(Entity, Option<&mut AmbientLight>, Option<&mut Exposure>), With<MainCamera>>,
 ) {
-    let o = options(&packs);
     if let Ok(mut v) = sky.single_mut() {
         let want = if o.on { Visibility::Hidden } else { Visibility::Inherited };
         if *v != want {
@@ -607,7 +734,7 @@ fn sky_and_sun(
         {
             e.despawn();
         }
-        if let Ok((cam, _)) = camera.single() {
+        if let Ok((cam, _, Some(_))) = camera.single() {
             commands.entity(cam).remove::<Exposure>();
         }
         return;
@@ -640,10 +767,16 @@ fn sky_and_sun(
             }
         }
     }
-    if let Ok((cam, ambient)) = camera.single_mut() {
+    if let Ok((cam, ambient, exposure)) = camera.single_mut() {
         // Daylight is real sunlight, so the camera's exposure matches it; at night the game's own lights stay.
         let ev = if night { 9.7 } else { 13.0 } - (o.exposure - 1.0) * 2.0;
-        commands.entity(cam).insert(Exposure { ev100: ev });
+        match exposure {
+            Some(mut e) if e.ev100 != ev => e.ev100 = ev,
+            Some(_) => {}
+            None => {
+                commands.entity(cam).insert(Exposure { ev100: ev });
+            }
+        }
         if let Some(mut a) = ambient
             && !night
         {
@@ -654,13 +787,12 @@ fn sky_and_sun(
 
 /// Rain soaks the roads and ground: darker, and shiny.
 fn wet_roads(
-    packs: Res<Packs>,
+    o: Res<Options>,
     world: Res<World>,
     mut state: ResMut<State>,
     ground: Query<&MeshMaterial3d<StandardMaterial>, With<Wet>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let o = options(&packs);
     let weather = world.weather_kind();
     let wetness = match weather {
         Weather::Rain => 1.0,
@@ -700,7 +832,7 @@ fn wet_roads(
 /// At night the street lamps nearest the camera really light the road, and
 /// the player's headlights throw shadows.
 fn night_lights(
-    packs: Res<Packs>,
+    o: Res<Options>,
     game: Res<Game>,
     world: Res<World>,
     time: Res<Time<Real>>,
@@ -709,7 +841,6 @@ fn night_lights(
     mut lights: Query<(&mut PointLight, &mut Transform)>,
     mut spots: Query<&mut SpotLight>,
 ) {
-    let o = options(&packs);
     let night = o.on && world.is_night();
     state.lamp_timer -= time.delta_secs();
     if state.lamp_timer <= 0.0 {
@@ -750,7 +881,7 @@ fn night_lights(
 
 /// Headlight beams in the night air: soft glowing cones from the player's headlights.
 fn beams(
-    packs: Res<Packs>,
+    o: Res<Options>,
     game: Res<Game>,
     world: Res<World>,
     mut state: ResMut<State>,
@@ -758,7 +889,6 @@ fn beams(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let o = options(&packs);
     let car = game.car.as_ref();
     let show = o.on && o.beams > 0.0 && world.is_night() && game.mode == Mode::Drive;
     if state.beam_car != car.map(|c| c.root) || !show {
@@ -815,13 +945,12 @@ fn beams(
 /// The lens: film grain, and raindrops on the lens in the rain.
 fn lens(
     mut contexts: EguiContexts,
-    packs: Res<Packs>,
+    o: Res<Options>,
     game: Res<Game>,
     world: Res<World>,
     time: Res<Time<Real>>,
     mut state: ResMut<State>,
 ) -> Result {
-    let o = options(&packs);
     if !o.on || game.screen_shot {
         return Ok(());
     }
@@ -857,21 +986,39 @@ fn lens(
             egui::Stroke::new(1.0, egui::Color32::from_white_alpha(40)),
         );
     }
-    // Grain: faint specks that change every frame.
+    // Grain: faint specks that change every frame. One tile of specks is
+    // made once and laid over the screen at a new random offset each frame
+    // (drawing each speck as its own rectangle cost hundreds a frame).
     if o.grain > 0.0 {
-        let count = (o.grain * 900.0) as usize;
-        for _ in 0..count {
-            let at = egui::pos2(
-                r.left() + game::rng::random() as f32 * r.width(),
-                r.top() + game::rng::random() as f32 * r.height(),
-            );
-            let v = if game::rng::random() < 0.5 { 255 } else { 0 };
-            painter.rect_filled(
-                egui::Rect::from_min_size(at, egui::vec2(1.5, 1.5)),
-                0.0,
-                egui::Color32::from_rgba_unmultiplied(v, v, v, (o.grain * 40.0) as u8),
-            );
+        if state.grain.as_ref().is_none_or(|(amount, _)| *amount != o.grain) {
+            let tile = ctx.load_texture("film-grain", grain_tile(o.grain), egui::TextureOptions::NEAREST_REPEAT);
+            state.grain = Some((o.grain, tile));
         }
+        let Some((_, tile)) = &state.grain else { return Ok(()) };
+        let size = GRAIN_TILE as f32 * 1.5;
+        let offset = egui::pos2(game::rng::random() as f32, game::rng::random() as f32);
+        let uv = egui::Rect::from_min_size(offset, egui::vec2(r.width() / size, r.height() / size));
+        painter.image(tile.id(), r, uv, egui::Color32::from_white_alpha((o.grain * 40.0) as u8));
     }
     Ok(())
+}
+
+/// Texels across a tile of film grain (each drawn 1.5 points wide).
+const GRAIN_TILE: usize = 128;
+
+/// A tile of film grain: black and white specks on clear glass, 900 to a
+/// 1280 x 720 screen at full grain, like the old one rectangle per speck.
+fn grain_tile(amount: f32) -> egui::ColorImage {
+    let mut pixels = vec![egui::Color32::TRANSPARENT; GRAIN_TILE * GRAIN_TILE];
+    let tile_points = (GRAIN_TILE as f32 * 1.5).powi(2);
+    let count = (amount * 900.0 * tile_points / (1280.0 * 720.0)).round() as usize;
+    for _ in 0..count.max(1) {
+        let at = (game::rng::random() * pixels.len() as f64) as usize % pixels.len();
+        pixels[at] = if game::rng::random() < 0.5 {
+            egui::Color32::WHITE
+        } else {
+            egui::Color32::BLACK
+        };
+    }
+    egui::ColorImage::new([GRAIN_TILE, GRAIN_TILE], pixels)
 }

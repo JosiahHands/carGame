@@ -129,8 +129,84 @@ pub struct CarPhysics {
     pub turbo: f64,
     pub turbo_power: f64,
     pub config: Option<CarConfig>,
+    /// The poses before and after the last step, for drawing between them.
+    pub smoothing: Smoothing,
     last_forward: f64,
     jump_held: bool,
+}
+
+/// Where a car is and how it leans: what drawing it needs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pose {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub heading: f64,
+    pub pitch: f64,
+    pub ground_roll: f64,
+    pub body_pitch: f64,
+    pub roll: f64,
+}
+
+impl Pose {
+    pub fn of(p: &CarPhysics) -> Self {
+        Pose {
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            heading: p.heading,
+            pitch: p.pitch,
+            ground_roll: p.ground_roll,
+            body_pitch: p.body_pitch,
+            roll: p.roll,
+        }
+    }
+
+    /// `t` of the way from `self` to `to`; angles turn the short way round.
+    pub fn blend(&self, to: &Pose, t: f64) -> Pose {
+        let mix = |a: f64, b: f64| a + (b - a) * t;
+        let turn = |a: f64, b: f64| {
+            let d = (b - a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            a + d * t
+        };
+        Pose {
+            x: mix(self.x, to.x),
+            y: mix(self.y, to.y),
+            z: mix(self.z, to.z),
+            heading: turn(self.heading, to.heading),
+            pitch: turn(self.pitch, to.pitch),
+            ground_roll: turn(self.ground_roll, to.ground_roll),
+            body_pitch: turn(self.body_pitch, to.body_pitch),
+            roll: turn(self.roll, to.roll),
+        }
+    }
+}
+
+/// Physics runs in fixed steps, so a frame can come after 0, 1 or 2 of
+/// them. Drawing the car part way between its last two steps keeps it moving
+/// smoothly, instead of jumping a step at a time against the smooth camera
+/// (which the graphics pack's motion blur made flicker at speed).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Smoothing {
+    before: Pose,
+    after: Pose,
+}
+
+impl Smoothing {
+    /// Farther than this in one step is a teleport, never blended.
+    const JUMP: f64 = 5.0;
+
+    /// The pose to draw, `fraction` (0..1) of a step after the last one ran.
+    /// A car moved outside its steps (placed, reset, recovered) is drawn
+    /// where it is now.
+    pub fn shown(&self, car: &CarPhysics, fraction: f64) -> Pose {
+        let now = Pose::of(car);
+        let (a, b) = (&self.before, &self.after);
+        if now != *b || (b.x - a.x).hypot(b.z - a.z) > Self::JUMP || (b.y - a.y).abs() > Self::JUMP {
+            return now;
+        }
+        a.blend(b, fraction.clamp(0.0, 1.0))
+    }
 }
 
 /// The car's size, from its model.
@@ -314,6 +390,13 @@ impl CarPhysics {
     }
 
     pub fn step(&mut self, dt: f64, input: &CarInput, world: &mut World, dynamics: &Dynamics) -> StepEvents {
+        self.smoothing.before = Pose::of(self);
+        let events = self.advance(dt, input, world, dynamics);
+        self.smoothing.after = Pose::of(self);
+        events
+    }
+
+    fn advance(&mut self, dt: f64, input: &CarInput, world: &mut World, dynamics: &Dynamics) -> StepEvents {
         let mut events = StepEvents::default();
         let mut fx = self.heading.sin();
         let mut fz = self.heading.cos();
@@ -717,6 +800,43 @@ mod tests {
             },
         );
         p
+    }
+
+    /// Frames between physics steps draw the car part way along, angles
+    /// the short way round, and a car moved outside its steps where it is.
+    #[test]
+    fn smoothing_draws_between_steps() {
+        let mut world = World::empty();
+        let mut p = car();
+        let full = CarInput {
+            throttle: 1.0,
+            ..Default::default()
+        };
+        for _ in 0..240 {
+            p.step(1.0 / 120.0, &full, &mut world, &None);
+        }
+        let before = p.smoothing.before;
+        let now = Pose::of(&p);
+        assert!(now.z > before.z, "the car moved forward in the last step");
+        let half = p.smoothing.shown(&p, 0.5);
+        assert!((half.z - (before.z + now.z) / 2.0).abs() < 1e-12);
+        let near = |a: Pose, b: Pose| (a.z - b.z).abs() < 1e-12 && (a.body_pitch - b.body_pitch).abs() < 1e-12;
+        assert!(near(p.smoothing.shown(&p, 1.0), now));
+        assert!(near(p.smoothing.shown(&p, 0.0), before));
+
+        let a = Pose {
+            heading: std::f64::consts::PI - 0.1,
+            ..Pose::default()
+        };
+        let b = Pose {
+            heading: -std::f64::consts::PI + 0.1,
+            ..Pose::default()
+        };
+        let mid = a.blend(&b, 0.5).heading;
+        assert!((mid.abs() - std::f64::consts::PI).abs() < 1e-9, "turned the long way: {mid}");
+
+        p.reset(500.0, 500.0, 0.0, true, &None);
+        assert_eq!(p.smoothing.shown(&p, 0.3), Pose::of(&p), "a reset car is drawn where it is");
     }
 
     /// The stock car on flat ground, driven the same way as the 1.2.x game

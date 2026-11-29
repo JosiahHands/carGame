@@ -122,6 +122,9 @@ fn dents(
     mut saved: ResMut<Dents>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut parts: Query<(&mut Mesh3d, &GlobalTransform)>,
+    places: Query<&GlobalTransform, Without<Mesh3d>>,
+    children: Query<&Children>,
+    shown: Query<&InheritedVisibility>,
 ) {
     let (_, _, _, on, _) = options(&packs);
     let driving = game.mode == Mode::Drive;
@@ -144,16 +147,25 @@ fn dents(
         return;
     }
     let Some(car) = game.car.clone() else { return };
-    let p = &game.physics;
-    let rotation = Quat::from_euler(EulerRot::YXZ, p.heading as f32, p.pitch as f32, p.ground_roll as f32);
-    let origin = game.car_position();
+    // Where the car was last drawn, the same moment as its parts' places
+    // below: the physics has moved on since, by up to a metre at speed.
+    let Ok(root) = places.get(car.root) else { return };
+    let (_, rotation, origin) = root.to_scale_rotation_translation();
+    // The car's own parts, and whatever else is drawn on its body: a pack's
+    // real car body (Photo Real hides the game's own body under it).
+    let mut targets: Vec<Entity> = car.lit_parts.iter().map(|(e, _)| *e).collect();
+    for e in children.iter_descendants(car.body) {
+        if !targets.contains(&e) && parts.contains(e) && shown.get(e).is_ok_and(|v| v.get()) {
+            targets.push(e);
+        }
+    }
     for [along, across, nx, nz, lost] in fresh {
         let size = (car.length / 4.4).max(0.2) as f32;
         let radius = (0.55 + (lost / 25.0).min(1.0) as f32 * 0.6) * size;
         let depth = (0.03 + lost as f32 * 0.006).min(0.22) * size;
         let center = origin + rotation * Vec3::new(across as f32, car.height as f32 * 0.45, along as f32);
         let push = Vec3::new(nx as f32, -0.15, nz as f32).normalize_or_zero() * depth;
-        for (e, _) in &car.lit_parts {
+        for e in &targets {
             let Ok((mut mesh3d, global)) = parts.get_mut(*e) else { continue };
             let Some(mesh) = meshes.get(&mesh3d.0) else { continue };
             // Only meshes kept in memory can be dented (the car's own parts are).
@@ -161,7 +173,6 @@ fn dents(
                 continue;
             }
             let to_local = global.affine().inverse();
-            let local_center = to_local.transform_point3(center);
             let local_push = to_local.transform_vector3(push);
             let to_world = global.affine();
             let mut copy = mesh.clone();
@@ -174,7 +185,6 @@ fn dents(
                         continue;
                     }
                     let falloff = (1.0 - d / radius).powi(2);
-                    let _ = local_center;
                     pos[0] += local_push.x * falloff;
                     pos[1] += local_push.y * falloff;
                     pos[2] += local_push.z * falloff;
