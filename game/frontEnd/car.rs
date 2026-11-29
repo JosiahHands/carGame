@@ -206,6 +206,10 @@ pub struct WheelRig {
     pub front: bool,
     /// Meters, with the car's size.
     pub radius: f64,
+    /// The angle between the rim's repeating parts (spokes, bolts or tread),
+    /// radians: a wheel drawn turning more than half of this a frame looks
+    /// like it's turning backwards.
+    pub repeat: f64,
 }
 
 /// A car body's shape after its length, width and height settings.
@@ -1192,6 +1196,7 @@ pub fn build_car(ctx: &mut CarBuildCtx, config: &CarConfig, night: bool, with_li
                 spin,
                 front,
                 radius: (r * scale) as f64,
+                repeat: wheel_repeat(&config.wheel_style),
             });
         }
     }
@@ -1328,6 +1333,17 @@ pub struct ExhaustShift(pub std::collections::HashMap<Entity, Vec3>);
 /// On a car that mustn't be redrawn by packs (the see-through ghost).
 #[derive(Component)]
 pub struct Ghost;
+
+/// The angle between a rim style's repeating parts, radians (see `build_wheel`).
+fn wheel_repeat(style: &str) -> f64 {
+    let count = match style {
+        "fiveSpoke" | "dish" => 5.0,
+        "multiSpoke" => 12.0,
+        // The plain rim's tire has 16 tread blocks.
+        _ => 16.0,
+    };
+    std::f64::consts::TAU / count
+}
 
 /// The parts of a wheel, by material, in the wheel's own space (axle along x, rim facing +x).
 fn build_wheel(style: &str, radius: f32, width: f32) -> Vec<(Mat, MeshData)> {
@@ -1648,10 +1664,14 @@ impl CarRig {
         for &flame in &self.flames {
             let stretch = 0.75 + crate::rng::random() as f32 * 0.5;
             commands.entity(flame).queue(move |mut e: EntityWorldMut| {
-                if let Some(mut v) = e.get_mut::<Visibility>() {
-                    *v = if on { Visibility::Inherited } else { Visibility::Hidden };
+                // Only touch what changes, so hidden flames cost nothing each frame.
+                let want = if on { Visibility::Inherited } else { Visibility::Hidden };
+                if let Some(mut v) = e.get_mut::<Visibility>()
+                    && *v != want
+                {
+                    *v = want;
                 }
-                if let Some(mut t) = e.get_mut::<Transform>() {
+                if on && let Some(mut t) = e.get_mut::<Transform>() {
                     t.scale = Vec3::new(1.2, 1.2, stretch);
                 }
             });

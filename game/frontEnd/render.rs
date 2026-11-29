@@ -2271,7 +2271,6 @@ pub mod world_render {
     struct EffectMeshes {
         glow: Handle<Mesh>,
         smoke: Handle<Mesh>,
-        debris: Handle<Mesh>,
         flashes: Handle<Mesh>,
         scorch: Handle<Mesh>,
         weather: Handle<Mesh>,
@@ -2303,7 +2302,95 @@ pub mod world_render {
                         .chain()
                         .in_set(WorldRenderSet)
                         .before(TransformSystems::Propagate),
+                )
+                .add_systems(
+                    PostUpdate,
+                    steady_shadows
+                        .after(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades)
+                        .before(bevy::light::SimulationLightSystems::UpdateLightFrusta),
                 );
+        }
+    }
+
+    /// Keeps the sun's shadows still while the view widens with speed.
+    ///
+    /// Bevy sizes each shadow area (cascade) to fit the camera's view, rounded
+    /// up to whole meters. The view widens a little every frame as the car
+    /// speeds up, so that size kept stepping, and every step moved every
+    /// shadow edge on screen. The main camera's areas are sized for the widest
+    /// view the camera ever has instead, so they only follow the camera.
+    /// (The maths is Bevy's own `calculate_cascade`, with that one change.)
+    fn steady_shadows(
+        shadow_map: Res<bevy::light::DirectionalLightShadowMap>,
+        rig: Res<crate::camera::CameraRig>,
+        camera: Query<(Entity, &GlobalTransform, &Projection), With<MainCamera>>,
+        mut lights: Query<(
+            &GlobalTransform,
+            &DirectionalLight,
+            &bevy::light::CascadeShadowConfig,
+            &mut bevy::light::Cascades,
+        )>,
+    ) {
+        use bevy::camera::CameraProjection;
+        use bevy::math::Vec3A;
+        let Ok((view, view_transform, Projection::Perspective(projection))) = camera.single() else {
+            return;
+        };
+        let mut widest = projection.clone();
+        widest.fov = widest.fov.max(rig.widest_fov().to_radians());
+        let texture_size = shadow_map.size as f32;
+        for (light_transform, light, config, mut cascades) in &mut lights {
+            if !light.shadow_maps_enabled || !cascades.cascades.contains_key(&view) {
+                continue;
+            }
+            let world_from_light = Mat4::from_quat(light_transform.rotation());
+            let light_from_view = world_from_light.transpose() * view_transform.to_matrix();
+            let overlap = 1.0 - config.overlap_proportion;
+            let nears = std::iter::once(config.minimum_distance).chain(config.bounds.iter().map(|b| overlap * b));
+            let steady: Vec<_> = nears
+                .zip(config.bounds.iter())
+                .map(|(near, &far)| {
+                    let corners = widest.get_frustum_corners(-near, -far);
+                    let mut min = Vec3A::splat(f32::MAX);
+                    let mut max = Vec3A::splat(f32::MIN);
+                    for corner in corners {
+                        let c = light_from_view.transform_point3a(corner);
+                        min = min.min(c);
+                        max = max.max(c);
+                    }
+                    let body = (corners[0] - corners[6]).length_squared();
+                    let far_plane = (corners[4] - corners[6]).length_squared();
+                    let diameter = body.max(far_plane).sqrt().ceil();
+                    let texel = diameter / texture_size;
+                    let center = Vec3A::new(
+                        (0.5 * (min.x + max.x) / texel).floor() * texel,
+                        (0.5 * (min.y + max.y) / texel).floor() * texel,
+                        max.z,
+                    );
+                    let light_t = world_from_light.transpose();
+                    let cascade_from_world = Mat4::from_cols(light_t.x_axis, light_t.y_axis, light_t.z_axis, (-center).extend(1.0));
+                    let world_from_cascade = Mat4::from_cols(
+                        world_from_light.x_axis,
+                        world_from_light.y_axis,
+                        world_from_light.z_axis,
+                        world_from_light * center.extend(1.0),
+                    );
+                    let r = (max.z - min.z).recip();
+                    let clip_from_cascade = Mat4::from_cols(
+                        Vec4::new(2.0 / diameter, 0.0, 0.0, 0.0),
+                        Vec4::new(0.0, 2.0 / diameter, 0.0, 0.0),
+                        Vec4::new(0.0, 0.0, r, 0.0),
+                        Vec4::new(0.0, 0.0, 1.0, 1.0),
+                    );
+                    bevy::light::cascade::Cascade {
+                        world_from_cascade,
+                        clip_from_cascade,
+                        clip_from_world: clip_from_cascade * cascade_from_world,
+                        texel_size: texel,
+                    }
+                })
+                .collect();
+            cascades.cascades.insert(view, steady);
         }
     }
 
@@ -2398,10 +2485,6 @@ pub mod world_render {
             depth_bias: 2.0,
             ..default()
         });
-        let debris = materials.add(StandardMaterial {
-            perceptual_roughness: 0.9,
-            ..default()
-        });
         let weather_mat = materials.add(StandardMaterial {
             base_color: Color::WHITE,
             base_color_texture: Some(glow_tex.clone()),
@@ -2412,19 +2495,12 @@ pub mod world_render {
         let tri = PrimitiveTopology::TriangleList;
         let glow_mesh = empty_mesh(&mut meshes, tri);
         let smoke_mesh = empty_mesh(&mut meshes, tri);
-        let debris_mesh = empty_mesh(&mut meshes, tri);
         let flash_mesh = empty_mesh(&mut meshes, tri);
         let scorch_mesh = empty_mesh(&mut meshes, tri);
         let weather_mesh = empty_mesh(&mut meshes, tri);
         let quiet = || (NotShadowCaster, NotShadowReceiver, bevy::camera::visibility::NoFrustumCulling);
         commands.spawn((Mesh3d(glow_mesh.clone()), MeshMaterial3d(additive), Transform::default(), quiet()));
         commands.spawn((Mesh3d(smoke_mesh.clone()), MeshMaterial3d(blended), Transform::default(), quiet()));
-        commands.spawn((
-            Mesh3d(debris_mesh.clone()),
-            MeshMaterial3d(debris),
-            Transform::default(),
-            bevy::camera::visibility::NoFrustumCulling,
-        ));
         commands.spawn((Mesh3d(flash_mesh.clone()), MeshMaterial3d(flashes), Transform::default(), quiet()));
         commands.spawn((Mesh3d(scorch_mesh.clone()), MeshMaterial3d(scorch), Transform::default(), quiet()));
         let weather_entity = commands
@@ -2451,7 +2527,6 @@ pub mod world_render {
         commands.insert_resource(EffectMeshes {
             glow: glow_mesh,
             smoke: smoke_mesh,
-            debris: debris_mesh,
             flashes: flash_mesh,
             scorch: scorch_mesh,
             weather: weather_mesh,
@@ -3294,13 +3369,70 @@ pub mod world_render {
         m.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
-    /// Rebuilds the effect meshes from the particles, debris and flashes.
+    /// The shapes the effects are made of, built once.
+    struct EffectShapes {
+        cube: Mesh,
+        ball: Mesh,
+        ring: Mesh,
+        rod: Mesh,
+        flat: Mesh,
+    }
+
+    impl Default for EffectShapes {
+        fn default() -> Self {
+            EffectShapes {
+                cube: bevy::shape::Cuboid::new(1.0, 1.0, 1.0).mesh().build(),
+                ball: bevy::shape::Sphere::new(1.0).mesh().ico(2).unwrap(),
+                ring: bevy::shape::Annulus::new(0.8, 1.0).mesh().resolution(48).build(),
+                rod: bevy::shape::Cuboid::new(0.05, 0.05, 1.0).mesh().build(),
+                flat: bevy::shape::Plane3d::default().mesh().size(1.0, 1.0).build(),
+            }
+        }
+    }
+
+    /// Puts an effect mesh's new shape on the GPU. One that's still empty is
+    /// left alone: changing it would upload it again every frame for nothing.
+    fn upload(meshes: &mut Assets<Mesh>, handle: &Handle<Mesh>, data: MeshData, was_empty: &mut bool) {
+        let empty = data.positions.is_empty();
+        if empty && *was_empty {
+            return;
+        }
+        *was_empty = empty;
+        if let Some(mut mesh) = meshes.get_mut(handle) {
+            set_mesh(&mut mesh, data);
+        }
+    }
+
+    /// A flying piece of debris (one per slot in the effects' debris pool).
+    #[derive(Component)]
+    struct DebrisPiece;
+
+    /// The debris pieces' entities, the color each was last given, and a
+    /// material for each color seen.
+    #[derive(Default)]
+    struct DebrisPieces {
+        entities: Vec<Entity>,
+        colors: Vec<[u32; 3]>,
+        cube: Option<Handle<Mesh>>,
+        materials: HashMap<[u32; 3], Handle<StandardMaterial>>,
+    }
+
+    /// Rebuilds the effect meshes from the particles and flashes, and moves the debris.
     fn effects_meshes(
         world: Res<World>,
         handles: Option<Res<EffectMeshes>>,
         mut meshes: ResMut<Assets<Mesh>>,
+        mut materials: ResMut<Assets<StandardMaterial>>,
         camera: Query<&GlobalTransform, With<MainCamera>>,
         mut lights: Query<(&mut PointLight, &mut Transform)>,
+        mut pieces: Query<
+            (&mut Transform, &mut Visibility, &mut MeshMaterial3d<StandardMaterial>),
+            (With<DebrisPiece>, Without<PointLight>),
+        >,
+        mut commands: Commands,
+        shapes: Local<EffectShapes>,
+        mut debris: Local<DebrisPieces>,
+        mut empty: Local<[bool; 4]>,
     ) {
         let Some(h) = handles else { return };
         let Ok(cam) = camera.single() else { return };
@@ -3309,7 +3441,7 @@ pub mod world_render {
         // Smoke and dust aren't lit by the scene's lights, so at night they're
         // darkened here (otherwise tire smoke glows white in the dark).
         let smoke_light = if world.is_night() { 0.08 } else { 1.0 };
-        for (pool, handle, additive) in [(&fx.glow, &h.glow, true), (&fx.smoke, &h.smoke, false)] {
+        for (i, (pool, handle, additive)) in [(&fx.glow, &h.glow, true), (&fx.smoke, &h.smoke, false)].into_iter().enumerate() {
             let mut m = MeshData::default();
             for p in pool.iter().filter(|p| p.alive) {
                 let t = (p.age / p.life) as f32;
@@ -3329,32 +3461,66 @@ pub mod world_render {
                 };
                 billboard(&mut m, p.pos.as_vec3(), size, right, up, color);
             }
-            if let Some(mut mesh) = meshes.get_mut(handle) {
-                set_mesh(&mut mesh, m);
-            }
+            upload(&mut meshes, handle, m, &mut empty[i]);
         }
-        // Debris: little boxes.
-        let mut m = MeshData::default();
-        let cube = bevy::shape::Cuboid::new(1.0, 1.0, 1.0).mesh().build();
-        for d in fx.debris.iter().filter(|d| d.alive) {
-            let t = Transform::from_translation(d.pos.as_vec3())
+        // Debris: little boxes, each its own entity that moves, so the
+        // renderer knows how it moved (for motion blur and smoothing over
+        // frames); boxes rebuilt in place each frame looked like they stood
+        // still, and smeared.
+        let cube = debris.cube.get_or_insert_with(|| meshes.add(shapes.cube.clone())).clone();
+        while debris.entities.len() < fx.debris.len() {
+            let e = commands.spawn((
+                DebrisPiece,
+                Mesh3d(cube.clone()),
+                MeshMaterial3d(Handle::<StandardMaterial>::default()),
+                Transform::default(),
+                Visibility::Hidden,
+            ));
+            debris.entities.push(e.id());
+            debris.colors.push([u32::MAX; 3]);
+        }
+        for (i, d) in fx.debris.iter().enumerate() {
+            let Ok((mut t, mut visibility, mut material)) = pieces.get_mut(debris.entities[i]) else {
+                continue;
+            };
+            if !d.alive {
+                if *visibility != Visibility::Hidden {
+                    *visibility = Visibility::Hidden;
+                }
+                continue;
+            }
+            *t = Transform::from_translation(d.pos.as_vec3())
                 .with_rotation(Quat::from_euler(EulerRot::XYZ, d.rot.x as f32, d.rot.y as f32, d.rot.z as f32))
                 .with_scale(d.scale.as_vec3().max(Vec3::splat(0.0001)));
-            let c = Color::srgb(d.color[0], d.color[1], d.color[2]).to_linear();
-            m.add_mesh(&cube, &t, [c.red, c.green, c.blue, 1.0]);
-        }
-        if let Some(mut mesh) = meshes.get_mut(&h.debris) {
-            set_mesh(&mut mesh, m);
+            if *visibility != Visibility::Inherited {
+                *visibility = Visibility::Inherited;
+            }
+            let color = d.color.map(f32::to_bits);
+            if debris.colors[i] != color {
+                debris.colors[i] = color;
+                let handle = debris
+                    .materials
+                    .entry(color)
+                    .or_insert_with(|| {
+                        materials.add(StandardMaterial {
+                            base_color: Color::srgb(d.color[0], d.color[1], d.color[2]),
+                            perceptual_roughness: 0.9,
+                            ..default()
+                        })
+                    })
+                    .clone();
+                material.0 = handle;
+            }
         }
         // Fireballs, rings and tracers glow.
         let mut m = MeshData::default();
-        let ball = bevy::shape::Sphere::new(1.0).mesh().ico(2).unwrap();
+        let ball = &shapes.ball;
         for f in fx.fireballs.iter().filter(|f| f.alive) {
             let t = (f.age / f.life) as f32;
             let a = (1.0 - t) * 0.9;
             let c = Color::srgb(1.0, 0.65 - t * 0.4, (0.25 - t * 0.2).max(0.0)).to_linear();
             m.add_mesh(
-                &ball,
+                ball,
                 &Transform::from_translation(f.pos.as_vec3()).with_scale(Vec3::splat((f.size as f32) * (0.4 + t.sqrt() * 1.1))),
                 [c.red * a, c.green * a, c.blue * a, a],
             );
@@ -3364,16 +3530,15 @@ pub mod world_render {
             let a = (1.0 - t) * 0.9;
             let c = hex_color(0x9fdcff).to_linear();
             let s = 1.0 + f.size as f32 * t.sqrt();
-            let ring = bevy::shape::Annulus::new(0.8, 1.0).mesh().resolution(48).build();
             m.add_mesh(
-                &ring,
+                &shapes.ring,
                 &Transform::from_translation(f.pos.as_vec3())
                     .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
                     .with_scale(Vec3::splat(s)),
                 [c.red * a, c.green * a, c.blue * a, a],
             );
         }
-        let rod = bevy::shape::Cuboid::new(0.05, 0.05, 1.0).mesh().build();
+        let rod = &shapes.rod;
         let tracer_color = hex_color(0xffd27a).to_linear();
         for f in fx.tracers.iter().filter(|f| f.alive) {
             let length = f.from.distance(f.to);
@@ -3389,24 +3554,20 @@ pub mod world_render {
                 1.0,
                 ((front - back) as f32).max(0.01),
             ));
-            m.add_mesh(&rod, &t, [tracer_color.red, tracer_color.green, tracer_color.blue, 1.0]);
+            m.add_mesh(rod, &t, [tracer_color.red, tracer_color.green, tracer_color.blue, 1.0]);
         }
-        if let Some(mut mesh) = meshes.get_mut(&h.flashes) {
-            set_mesh(&mut mesh, m);
-        }
+        upload(&mut meshes, &h.flashes, m, &mut empty[2]);
         // Scorch marks on the ground.
         let mut m = MeshData::default();
-        let flat = bevy::shape::Plane3d::default().mesh().size(1.0, 1.0).build();
+        let flat = &shapes.flat;
         for f in fx.scorch_marks.iter().filter(|f| f.alive) {
             let a = 0.75 * ((f.life - f.age) / 10.0).min(1.0) as f32;
             let t = Transform::from_translation(f.pos.as_vec3())
                 .with_rotation(Quat::from_rotation_y(f.turn as f32))
                 .with_scale(Vec3::new(f.size as f32, 1.0, f.size as f32));
-            m.add_mesh(&flat, &t, [0.0, 0.0, 0.0, a]);
+            m.add_mesh(flat, &t, [0.0, 0.0, 0.0, a]);
         }
-        if let Some(mut mesh) = meshes.get_mut(&h.scorch) {
-            set_mesh(&mut mesh, m);
-        }
+        upload(&mut meshes, &h.scorch, m, &mut empty[3]);
         if let Ok((mut light, mut t)) = lights.get_mut(h.light) {
             light.intensity = fx.light_intensity as f32 * LUMENS;
             light.color = Color::srgb(fx.light_color[0], fx.light_color[1], fx.light_color[2]);

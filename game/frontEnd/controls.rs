@@ -502,6 +502,9 @@ pub mod camera {
         pub position: Vec3,
         pub look_at: Vec3,
         desired: Vec3,
+        /// Where the car was at the last update: the camera eases its place
+        /// relative to the car, so how far it trails doesn't depend on the frame rate.
+        car: Vec3,
     }
 
     impl Default for CameraRig {
@@ -526,6 +529,7 @@ pub mod camera {
                     zoom: 0.0,
                 },
                 position: Vec3::new(0.0, 3.0, -7.0),
+                car: Vec3::ZERO,
                 look_at: Vec3::ZERO,
                 desired: Vec3::ZERO,
             }
@@ -533,6 +537,15 @@ pub mod camera {
     }
 
     impl CameraRig {
+        /// How much wider the view gets at top speed, and with a boost on top, in degrees.
+        const SPEED_ZOOM: f32 = 14.0;
+        const BOOST_ZOOM: f32 = 8.0;
+
+        /// The widest the view ever gets, in degrees.
+        pub fn widest_fov(&self) -> f32 {
+            self.base_fov + Self::SPEED_ZOOM + Self::BOOST_ZOOM
+        }
+
         pub fn next_mode(&mut self) -> CameraMode {
             self.mode = match self.mode {
                 CameraMode::Chase => CameraMode::Far,
@@ -573,6 +586,7 @@ pub mod camera {
         pub fn snap(&mut self, car: Vec3, heading: f32) {
             self.target(car, heading);
             self.position = self.desired;
+            self.car = car;
         }
 
         fn target(&mut self, car: Vec3, heading: f32) {
@@ -628,6 +642,7 @@ pub mod camera {
                 self.position = o.target + dir * o.distance;
                 self.look_at = o.target;
                 self.fov += (self.base_fov - self.fov) * (dt * 6.0).min(1.0);
+                self.car = car;
                 return;
             }
             self.target(car, heading);
@@ -635,10 +650,20 @@ pub mod camera {
                 self.position = self.desired;
             } else {
                 let stiffness = 6.0 * (speed / 30.0).max(1.0);
-                self.position = self.position.lerp(self.desired, 1.0 - (-dt * stiffness).exp());
+                // Easing towards a moving car leaves the camera trailing by
+                // speed / stiffness. Ease the camera's place relative to the
+                // car and add that trail on directly: chasing the moving car
+                // itself made the gap (and the car's size) pulse when the frame
+                // time changed.
+                let trail = speed.max(0.0) / stiffness;
+                let back = Vec3::new(heading.sin(), 0.0, heading.cos()) * trail;
+                let offset = self.position - self.car;
+                let want = self.desired - back - car;
+                self.position = car + offset.lerp(want, 1.0 - (-dt * stiffness).exp());
                 self.position.y = self.position.y.max(car.y + 0.6 * self.size);
             }
-            let fov = self.base_fov + (speed * 0.22).min(14.0) + if boosting { 8.0 } else { 0.0 };
+            self.car = car;
+            let fov = self.base_fov + (speed * 0.22).min(Self::SPEED_ZOOM) + if boosting { Self::BOOST_ZOOM } else { 0.0 };
             self.fov += (fov - self.fov) * (dt * 3.0).min(1.0);
         }
     }

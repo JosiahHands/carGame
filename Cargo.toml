@@ -41,8 +41,12 @@ living_city.workspace = true
 winit = { version = "=0.30.13", default-features = false }
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 
+# A message box when the game can't start (the same version winit already uses).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_UI_WindowsAndMessaging"] }
+
 [workspace.package]
-version = "1.4.1"
+version = "1.4.2"
 edition = "2024"
 rust-version = "1.97.1"
 publish = false

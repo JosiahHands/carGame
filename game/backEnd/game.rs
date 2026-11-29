@@ -213,6 +213,16 @@ impl Game {
         Vec3::new(self.physics.x as f32, self.physics.y as f32, self.physics.z as f32)
     }
 
+    /// How far into the next physics step this frame is, 0..1.
+    pub fn step_fraction(&self) -> f64 {
+        self.accumulator / STEP
+    }
+
+    /// Where to draw the player's car this frame: between its last two steps.
+    pub fn shown_pose(&self) -> crate::physics::Pose {
+        self.physics.smoothing.shown(&self.physics, self.step_fraction())
+    }
+
     pub fn car_radius(&self) -> f64 {
         if self.on_foot.is_some() {
             return crate::walk::RADIUS;
@@ -1968,9 +1978,11 @@ pub fn frame(mut ctx: Ctx, input: Inputs, mut windows: Query<&mut Window, With<P
         let o = &mut ctx.rig.orbit;
         o.target = o.target.lerp(target, (real_dt * 4.0).min(1.0) as f32);
     }
+    // The camera follows the car as it's drawn, so the two move together.
+    let shown = ctx.game.shown_pose();
     let (pos, heading, speed, boosting) = (
-        ctx.game.car_position(),
-        ctx.game.physics.heading as f32,
+        Vec3::new(shown.x as f32, shown.y as f32, shown.z as f32),
+        shown.heading as f32,
         ctx.game.physics.speed() as f32,
         ctx.game.physics.boosting,
     );
@@ -3109,17 +3121,22 @@ fn reward_event(ctx: &mut Ctx, r: &crate::event::EventResult, is_race: bool) -> 
 /// Moves the car's model to match the physics.
 pub fn sync_car(ctx: &mut Ctx, dt: f64) {
     let Some(car) = ctx.game.car.clone() else { return };
+    let shown = ctx.game.shown_pose();
     let p = &ctx.game.physics;
-    let root = Transform::from_translation(ctx.game.car_position())
+    let root = Transform::from_xyz(shown.x as f32, shown.y as f32, shown.z as f32)
         .with_rotation(Quat::from_euler(
             EulerRot::YXZ,
-            p.heading as f32,
-            p.pitch as f32,
-            p.ground_roll as f32,
+            shown.heading as f32,
+            shown.pitch as f32,
+            shown.ground_roll as f32,
         ))
         .with_scale(Vec3::splat(car.config.size as f32));
-    let body =
-        Transform::from_xyz(0.0, car.body_y, 0.0).with_rotation(Quat::from_euler(EulerRot::XYZ, p.body_pitch as f32, 0.0, p.roll as f32));
+    let body = Transform::from_xyz(0.0, car.body_y, 0.0).with_rotation(Quat::from_euler(
+        EulerRot::XYZ,
+        shown.body_pitch as f32,
+        0.0,
+        shown.roll as f32,
+    ));
     let night = ctx.world.is_night();
     let driving = ctx.game.mode == Mode::Drive;
     let braking = p.braking && driving;
@@ -3152,7 +3169,11 @@ pub fn set_transform(commands: &mut Commands, e: Entity, t: Transform) {
 
 pub fn spin_wheels(commands: &mut Commands, car: &CarRig, forward: f64, steer: f64, dt: f64) {
     for w in &car.wheels {
-        let turn = (forward / w.radius * dt) as f32;
+        // Fast wheels turn less than half a spoke a frame on screen, so they
+        // always look like they're turning forwards (as a blur would), not
+        // strobing slowly backwards.
+        let most = w.repeat * 0.4;
+        let turn = (forward / w.radius * dt).clamp(-most, most) as f32;
         commands.entity(w.spin).queue(move |mut e: EntityWorldMut| {
             if let Some(mut t) = e.get_mut::<Transform>() {
                 t.rotate_local_x(turn);
@@ -3180,6 +3201,7 @@ fn sync_rivals(ctx: &mut Ctx, dt: f64) {
         ..
     } = ctx;
     let g = &mut **game;
+    let fraction = g.step_fraction();
     if let Some(e) = g.event.as_mut() {
         for v in std::mem::take(&mut e.visuals) {
             match v {
@@ -3197,15 +3219,16 @@ fn sync_rivals(ctx: &mut Ctx, dt: f64) {
         }
         for r in e.racers.iter_mut().skip(1) {
             let p = &r.physics;
+            let shown = p.smoothing.shown(p, fraction);
             let Some(rig) = r.rival.as_mut().and_then(|v| v.rig.as_mut()) else {
                 continue;
             };
-            let root = Transform::from_xyz(p.x as f32, p.y as f32, p.z as f32)
+            let root = Transform::from_xyz(shown.x as f32, shown.y as f32, shown.z as f32)
                 .with_rotation(Quat::from_euler(
                     EulerRot::YXZ,
-                    p.heading as f32,
-                    p.pitch as f32,
-                    p.ground_roll as f32,
+                    shown.heading as f32,
+                    shown.pitch as f32,
+                    shown.ground_roll as f32,
                 ))
                 .with_scale(Vec3::splat(rig.config.size as f32));
             set_transform(commands, rig.root, root);
@@ -3214,9 +3237,9 @@ fn sync_rivals(ctx: &mut Ctx, dt: f64) {
                 rig.body,
                 Transform::from_xyz(0.0, rig.body_y, 0.0).with_rotation(Quat::from_euler(
                     EulerRot::XYZ,
-                    p.body_pitch as f32,
+                    shown.body_pitch as f32,
                     0.0,
-                    p.roll as f32,
+                    shown.roll as f32,
                 )),
             );
             spin_wheels(commands, rig, p.forward_speed, p.steer_angle, dt);
